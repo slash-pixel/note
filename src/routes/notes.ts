@@ -35,8 +35,24 @@ const error = (c: any, message: string, status: 400 | 401 | 403 | 404 | 409 = 40
 const activeYear = () => prisma.anneeScolaire.findFirst({ where: { est_active: true } });
 const getAssignment = (id_matiere: string, id_classe: string, id_annee: string) =>
   prisma.affectationCours.findUnique({ where: { id_matiere_id_classe_id_annee: { id_matiere, id_classe, id_annee } }, include: { matiere: true, classe: true } });
+
 const getSequence = (id_sequence: string, id_annee: string) =>
-  prisma.sequence.findFirst({ where: { id_sequence, trimestre: { id_annee } }, include: { trimestre: { include: { sequences: { orderBy: { numero_sequence: 'asc' } } } } } });
+  prisma.sequence.findFirst({
+    where: {
+      id_sequence,
+      trimestre: { id_annee }
+    },
+    include: {
+      trimestre: {
+        include: {
+          lot: true,
+          sequences: {
+            orderBy: { numero_sequence: 'asc' }
+          }
+        }
+      }
+    }
+  });
 
 // ---------------------------------------------------------------------------
 // Authentification
@@ -67,28 +83,107 @@ app.post('/admin/auth/login', async c => {
   return c.json({ token, role: 'admin', nom_complet: admin.nom_complet, email: admin.email, message: 'Connexion réussie' });
 });
 
+
+// Lots de trimestres de l'année scolaire active
+app.get('/lots', async c => {
+  const year = await activeYear();
+  if (!year) return error(c, 'Aucune année active');
+
+  const lots = await prisma.lotTrimestre.findMany({
+    where: { id_annee: year.id_annee },
+    orderBy: { numero_lot: 'asc' },
+    include: {
+      trimestres: {
+        orderBy: { numero_trimestre: 'asc' },
+        include: {
+          sequences: {
+            orderBy: { numero_sequence: 'asc' }
+          }
+        }
+      }
+    }
+  });
+
+  return c.json(lots.map(lot => ({
+    id_lot: lot.id_lot,
+    numero_lot: lot.numero_lot,
+    libelle_lot: `Lot ${lot.numero_lot}`,
+    trimestres: lot.trimestres.map(t => ({
+      id_trimestre: t.id_trimestre,
+      numero_trimestre: t.numero_trimestre,
+      libelle_trimestre: `Trimestre ${t.numero_trimestre}`,
+      sequences: t.sequences.map(s => ({
+        id_sequence: s.id_sequence,
+        numero_sequence: s.numero_sequence
+      }))
+    }))
+  })));
+});
+
+
+
 app.get('/trimestres', async c => {
   const year = await activeYear();
   if (!year) return error(c, 'Aucune année active');
-  return c.json(await prisma.trimestre.findMany({ where: { id_annee: year.id_annee }, orderBy: { numero_trimestre: 'asc' }, include: { sequences: { orderBy: { numero_sequence: 'asc' } } } }));
+
+  const trimestres = await prisma.trimestre.findMany({
+    where: { id_annee: year.id_annee },
+    orderBy: { numero_trimestre: 'asc' },
+    include: {
+      lot: true,
+      sequences: {
+        orderBy: { numero_sequence: 'asc' }
+      }
+    }
+  });
+
+  return c.json(
+    trimestres.map(t => ({
+      ...t,
+      numero_lot: t.lot?.numero_lot ?? null,
+      libelle_lot: t.lot ? `Lot ${t.lot.numero_lot}` : null
+    }))
+  );
 });
+
 app.get('/sequences', async c => {
   const year = await activeYear();
   if (!year) return error(c, 'Aucune année active');
-  const trimestres = await prisma.trimestre.findMany({ where: { id_annee: year.id_annee }, orderBy: { numero_trimestre: 'asc' }, include: { sequences: { orderBy: { numero_sequence: 'asc' } } } });
+
+  const trimestres = await prisma.trimestre.findMany({
+    where: { id_annee: year.id_annee },
+    orderBy: { numero_trimestre: 'asc' },
+    include: {
+      lot: true,
+      sequences: {
+        orderBy: { numero_sequence: 'asc' }
+      }
+    }
+  });
+
   return c.json(trimestres.map(t => ({
+    id_annee: year.id_annee,
+
+    id_lot: t.id_lot,
+    numero_lot: t.lot?.numero_lot ?? null,
+    libelle_lot: t.lot ? `Lot ${t.lot.numero_lot}` : null,
+
     id_trimestre: t.id_trimestre,
     numero_trimestre: t.numero_trimestre,
     libelle_trimestre: `Trimestre ${t.numero_trimestre}`,
+
     sequences: t.sequences.map((s, index) => ({
       id_sequence: s.id_sequence,
       numero_sequence: s.numero_sequence,
       type_sequence: index === 0 ? 'cc' : 'eva',
       poids: index === 0 ? 30 : 70,
-      libelle_sequence: index === 0 ? `CC${t.numero_trimestre}` : `Éva de niveau ${t.numero_trimestre}`
+      libelle_sequence: index === 0
+        ? `CC${t.numero_trimestre}`
+        : `Éva de niveau ${t.numero_trimestre}`
     }))
   })));
 });
+
 app.get('/classes', async c => {
   const year = await activeYear();
   if (!year) return error(c, 'Aucune année active');
@@ -228,7 +323,15 @@ async function resolveTarget(c: any, input: z.infer<typeof targetSchema>) {
 }
 const POIDS_CC = new Prisma.Decimal('0.3');
 const POIDS_EVA = new Prisma.Decimal('0.7');
-type TrimestreAvecSequences = NonNullable<Awaited<ReturnType<typeof getSequence>>>['trimestre'];
+type TrimestreAvecSequences = Prisma.TrimestreGetPayload<{
+  include: {
+    sequences: {
+      orderBy: {
+        numero_sequence: 'asc';
+      };
+    };
+  };
+}>;
 
 // 1re séquence du trimestre = CC, 2e = Éva de niveau
 const rolesTrimestre = (t: TrimestreAvecSequences) => ({ cc: t.sequences[0] ?? null, eva: t.sequences[1] ?? null });
@@ -433,16 +536,21 @@ app.post('/notes/sauvegarder', async c => {
         select: { id_eleve: true, id_sequence: true }
       });
       const sequenceIds = [...new Set(notesDuCours.map(n => n.id_sequence))];
-      const sequences = await tx.sequence.findMany({
-        where: { id_sequence: { in: sequenceIds } },
-        include: {
-          trimestre: {
-            include: {
-              sequences: { orderBy: { numero_sequence: 'asc' } }
-            }
-          }
+     
+const sequences = await tx.sequence.findMany({
+  where: { id_sequence: { in: sequenceIds } },
+  include: {
+    trimestre: {
+      include: {
+        lot: true,
+        sequences: {
+          orderBy: { numero_sequence: 'asc' }
         }
-      });
+      }
+    }
+  }
+});
+
       const sequenceById = new Map(sequences.map(sequence => [sequence.id_sequence, sequence]));
       const dejaActualises = new Set<string>();
 
@@ -1065,7 +1173,13 @@ app.get('/dashboard/liste', async c => {
 
   const sequences = await prisma.sequence.findMany({
     where: { trimestre: { id_annee: year.id_annee } },
-    include: { trimestre: true }
+    include: {
+  trimestre: {
+    include: {
+      lot: true
+    }
+  }
+}
   });
   const seqById = new Map(sequences.map(s => [s.id_sequence, s]));
   const typeSeq = new Map<string, 'cc' | 'eva'>();
@@ -1111,30 +1225,46 @@ app.get('/dashboard/liste', async c => {
     if (!a || !s) return [];
     const lock = lockMap.get(k);
     const verrouille = Boolean(lock);
-    return [{
-      id_affectation_cours: a.id_affectation_cours,
-      id_sequence: s.id_sequence,
-      classe: a.classe.nom_classe,
-      matiere: a.matiere.libelle_matiere,
-      enseignant: a.enseignant.nom_complet,
-      coefficient: num(a.coefficient),
-      trimestre: s.trimestre.numero_trimestre,
-      sequence: s.numero_sequence,
-      type: typeSeq.get(s.id_sequence) ?? 'cc',
-      libelle_partie: typeSeq.get(s.id_sequence) === 'eva' ? `Éva de niveau ${s.trimestre.numero_trimestre}` : `CC${s.trimestre.numero_trimestre}`,
-      effectif: effectifByClass.get(a.id_classe) ?? 0,
-      notes_saisies: counts.get(k) ?? 0,
-      statut: verrouille ? 'verrouille' as const : 'brouillon' as const,
-      date_verrouillage: lock?.date_verrouillage ?? null,
-      nom_fichier: buildFileName({
-        annee: year.libelle_annee,
-        classe: a.classe.nom_classe,
-        matiere: a.matiere.libelle_matiere,
-        trimestre: s.trimestre.numero_trimestre,
-        partie: typeSeq.get(s.id_sequence) ?? 'cc',
-        verrouille
-      })
-    }];
+
+return [{
+  id_affectation_cours: a.id_affectation_cours,
+  id_sequence: s.id_sequence,
+
+  id_lot: s.trimestre.id_lot,
+  numero_lot: s.trimestre.lot?.numero_lot ?? null,
+  libelle_lot: s.trimestre.lot
+    ? `Lot ${s.trimestre.lot.numero_lot}`
+    : null,
+
+  classe: a.classe.nom_classe,
+  matiere: a.matiere.libelle_matiere,
+  enseignant: a.enseignant.nom_complet,
+  coefficient: num(a.coefficient),
+
+  trimestre: s.trimestre.numero_trimestre,
+  sequence: s.numero_sequence,
+
+  type: typeSeq.get(s.id_sequence) ?? 'cc',
+  libelle_partie: typeSeq.get(s.id_sequence) === 'eva'
+    ? `Éva de niveau ${s.trimestre.numero_trimestre}`
+    : `CC${s.trimestre.numero_trimestre}`,
+
+  effectif: effectifByClass.get(a.id_classe) ?? 0,
+  notes_saisies: counts.get(k) ?? 0,
+
+  statut: verrouille ? 'verrouille' as const : 'brouillon' as const,
+  date_verrouillage: lock?.date_verrouillage ?? null,
+
+  nom_fichier: buildFileName({
+    annee: year.libelle_annee,
+    classe: a.classe.nom_classe,
+    matiere: a.matiere.libelle_matiere,
+    trimestre: s.trimestre.numero_trimestre,
+    partie: typeSeq.get(s.id_sequence) ?? 'cc',
+    verrouille
+  })
+}];
+
   });
 
   rows.sort((x, y) =>

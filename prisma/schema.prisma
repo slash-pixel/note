@@ -18,22 +18,37 @@ model AnneeScolaire {
   libelle_annee String  @unique
   est_active    Boolean @default(false)
 
+  lotsTrimestres     LotTrimestre[]
   trimestres         Trimestre[]
   affectationsEleves AffectationEleve[]
   affectationsCours  AffectationCours[]
+}
+
+model LotTrimestre {
+  id_lot     String @id @default(uuid()) @db.Uuid
+  numero_lot Int
+  id_annee   String @db.Uuid
+
+  annee      AnneeScolaire @relation(fields: [id_annee], references: [id_annee], onDelete: Restrict)
+  trimestres Trimestre[]
+
+  @@unique([id_annee, numero_lot])
 }
 
 model Trimestre {
   id_trimestre     String @id @default(uuid()) @db.Uuid
   numero_trimestre Int
   id_annee         String @db.Uuid
+  id_lot           String? @db.Uuid
 
   annee AnneeScolaire @relation(fields: [id_annee], references: [id_annee], onDelete: Restrict)
+  lot   LotTrimestre? @relation(fields: [id_lot], references: [id_lot], onDelete: Restrict)
 
   sequences Sequence[]
-  resultats  ResultatTrimestriel[]
+  resultats ResultatTrimestriel[]
 
   @@unique([id_annee, numero_trimestre])
+  @@index([id_lot])
 }
 
 model Sequence {

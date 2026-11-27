@@ -122,12 +122,24 @@ app.get('/doc', (c) => c.json({
     { name: 'Configuration' },
     { name: 'Authentification' },
     { name: 'Notes' },
+    { name: 'Lots', description: 'Organisation des trimestres en trois lots' },
     { name: 'Résultats trimestriels' },
     { name: 'Administration' },
     { name: 'Configuration' }, { name: 'Authentification' }, { name: 'Notes' },
     { name: 'Résultats trimestriels' }, { name: 'Administration' }, { name: 'Dashboard' }, { name: 'Niveaux' },
   ],
   paths: {
+    '/api/lots': {
+  get: {
+    tags: ['Lots'],
+    summary: 'Lister les lots de l’année scolaire active',
+    description: 'Chaque lot contient deux trimestres, et chaque trimestre contient deux séquences.',
+    responses: {
+      '200': response('Lots, trimestres et séquences'),
+      '400': response('Aucune année active')
+    }
+  }
+},
     '/api/parents/notes': {
       get: {
         tags: ['Parents'],
