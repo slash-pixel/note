@@ -16,6 +16,32 @@ const uuid = z.string().regex(
 const enseignantLoginSchema = z.object({ id_enseignant: uuid, mot_de_passe: z.string().min(1) });
 const adminLoginSchema = z.object({ email: z.string().email(), mot_de_passe: z.string().min(1) });
 const targetSchema = z.object({ id_classe: uuid, id_matiere: uuid, id_sequence: uuid });
+
+const competenceSchema = z.object({
+  id_classe: uuid,
+  id_matiere: uuid,
+  portee: z.enum(['LOT', 'TRIMESTRE']),
+  id_lot: uuid.optional(),
+  id_trimestre: uuid.optional(),
+  contenu_competence: z.string().max(5000)
+}).superRefine((v, ctx) => {
+  if (v.portee === 'LOT' && (!v.id_lot || v.id_trimestre)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id_lot'],
+      message: 'Un lot doit être renseigné, sans trimestre.'
+    });
+  }
+
+  if (v.portee === 'TRIMESTRE' && (!v.id_trimestre || v.id_lot)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id_trimestre'],
+      message: 'Un trimestre doit être renseigné, sans lot.'
+    });
+  }
+});
+
 const notesSchema = targetSchema.extend({
   coefficient: z.number().finite().min(0.01).max(99.99),
   notes: z.array(z.object({
@@ -53,6 +79,78 @@ const getSequence = (id_sequence: string, id_annee: string) =>
       }
     }
   });
+
+  // Récupère la compétence effective d'un trimestre.
+// Priorité : compétence propre au trimestre, puis compétence du lot.
+async function chargerCompetenceEffective(
+  id_affectation_cours: string,
+  id_trimestre: string,
+  id_annee: string
+) {
+  const trimestre = await prisma.trimestre.findFirst({
+    where: {
+      id_trimestre,
+      id_annee
+    },
+    select: {
+      id_trimestre: true,
+      id_lot: true
+    }
+  });
+
+  if (!trimestre) {
+    return {
+      contenu_competence: null,
+      portee_effective: null,
+      competence_trimestre: null,
+      competence_lot: null
+    };
+  }
+
+  // 1. Recherche d'une compétence propre au trimestre.
+  const competenceTrimestre = await prisma.competence.findFirst({
+    where: {
+      id_affectation_cours,
+      id_trimestre,
+      portee: 'TRIMESTRE'
+    },
+    select: {
+      id_competence: true,
+      contenu_competence: true,
+      date_modification: true
+    }
+  });
+
+  // 2. Recherche de la compétence du lot, si le trimestre appartient à un lot.
+  const competenceLot = trimestre.id_lot
+    ? await prisma.competence.findFirst({
+        where: {
+          id_affectation_cours,
+          id_lot: trimestre.id_lot,
+          portee: 'LOT'
+        },
+        select: {
+          id_competence: true,
+          contenu_competence: true,
+          date_modification: true
+        }
+      })
+    : null;
+
+  // 3. La compétence du trimestre est prioritaire.
+  const competenceEffective = competenceTrimestre ?? competenceLot;
+
+  return {
+    contenu_competence: competenceEffective?.contenu_competence ?? null,
+    portee_effective: competenceTrimestre
+      ? 'TRIMESTRE'
+      : competenceLot
+        ? 'LOT'
+        : null,
+    competence_trimestre: competenceTrimestre,
+    competence_lot: competenceLot
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Authentification
@@ -308,6 +406,236 @@ async function resolveAuthorizedAssignment(c: any, id_matiere: string, id_classe
     return { failure: error(c, 'Impossible de préparer ce cours pour la saisie.', 400) };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Enregistrement des compétences par lot ou par trimestre
+// ---------------------------------------------------------------------------
+app.post('/notes/competence', async c => {
+  const parsed = competenceSchema.safeParse(
+    await c.req.json().catch(() => null)
+  );
+
+  if (!parsed.success) {
+    return error(c, 'Données de compétence invalides');
+  }
+
+  const input = parsed.data;
+  const year = await activeYear();
+
+  if (!year) {
+    return error(c, 'Aucune année scolaire active');
+  }
+
+  try {
+    // Une compétence ne doit jamais créer automatiquement une affectation.
+    const existingAssignment = await getAssignment(
+      input.id_matiere,
+      input.id_classe,
+      year.id_annee
+    );
+
+    if (!existingAssignment) {
+      return error(c, 'Affectation de cours introuvable', 404);
+    }
+
+    // Vérification des droits de l'enseignant ou de l'administrateur.
+    const authorized = await resolveAuthorizedAssignment(
+      c,
+      input.id_matiere,
+      input.id_classe,
+      year.id_annee
+    );
+
+    if (authorized.failure) {
+      return authorized.failure;
+    }
+
+    const a = authorized.a;
+
+    if (!a) {
+      return error(c, 'Affectation de cours introuvable', 404);
+    }
+
+    const contenu = input.contenu_competence.trim();
+
+    const resultat = await prisma.$transaction(async tx => {
+      // Évite les modifications concurrentes sur ce cours.
+      await tx.$executeRaw`
+        SELECT pg_advisory_xact_lock(hashtext(${a.id_affectation_cours}), 0)
+      `;
+
+      let sequenceIds: string[] = [];
+
+      if (input.portee === 'TRIMESTRE') {
+        const trimestre = await tx.trimestre.findFirst({
+          where: {
+            id_trimestre: input.id_trimestre!,
+            id_annee: year.id_annee
+          },
+          include: {
+            sequences: {
+              orderBy: { numero_sequence: 'asc' }
+            }
+          }
+        });
+
+        if (!trimestre) {
+          throw new Error('TRIMESTRE_NOT_FOUND');
+        }
+
+        if (trimestre.sequences.length !== 2) {
+          throw new Error('INVALID_TRIMESTRE');
+        }
+
+        sequenceIds = trimestre.sequences.map(s => s.id_sequence);
+      } else {
+        const lot = await tx.lotTrimestre.findFirst({
+          where: {
+            id_lot: input.id_lot!,
+            id_annee: year.id_annee
+          },
+          include: {
+            trimestres: {
+              include: {
+                sequences: {
+                  orderBy: { numero_sequence: 'asc' }
+                }
+              }
+            }
+          }
+        });
+
+        if (!lot) {
+          throw new Error('LOT_NOT_FOUND');
+        }
+
+        if (
+          lot.trimestres.length !== 2 ||
+          lot.trimestres.some(t => t.sequences.length !== 2)
+        ) {
+          throw new Error('INVALID_LOT');
+        }
+
+        sequenceIds = lot.trimestres.flatMap(t =>
+          t.sequences.map(s => s.id_sequence)
+        );
+      }
+
+      // Une compétence ne peut plus être modifiée si une séquence
+      // appartenant à son périmètre est verrouillée.
+      const locks = await tx.verrouillageNote.findMany({
+        where: {
+          id_affectation_cours: a.id_affectation_cours,
+          id_sequence: { in: sequenceIds },
+          est_verrouille: true
+        }
+      });
+
+      if (locks.length > 0) {
+        throw new Error('COMPETENCE_LOCKED');
+      }
+
+      // Un contenu vide supprime uniquement la compétence de cette portée.
+      if (!contenu) {
+        if (input.portee === 'LOT') {
+          await tx.competence.deleteMany({
+            where: {
+              id_affectation_cours: a.id_affectation_cours,
+              id_lot: input.id_lot,
+              portee: 'LOT'
+            }
+          });
+        } else {
+          await tx.competence.deleteMany({
+            where: {
+              id_affectation_cours: a.id_affectation_cours,
+              id_trimestre: input.id_trimestre,
+              portee: 'TRIMESTRE'
+            }
+          });
+        }
+
+        return { supprimee: true };
+      }
+
+      // Création ou modification de la compétence.
+      if (input.portee === 'LOT') {
+        await tx.competence.upsert({
+          where: {
+            id_affectation_cours_id_lot: {
+              id_affectation_cours: a.id_affectation_cours,
+              id_lot: input.id_lot!
+            }
+          },
+          update: {
+            contenu_competence: contenu
+          },
+          create: {
+            id_affectation_cours: a.id_affectation_cours,
+            portee: 'LOT',
+            id_lot: input.id_lot!,
+            contenu_competence: contenu
+          }
+        });
+      } else {
+        await tx.competence.upsert({
+          where: {
+            id_affectation_cours_id_trimestre: {
+              id_affectation_cours: a.id_affectation_cours,
+              id_trimestre: input.id_trimestre!
+            }
+          },
+          update: {
+            contenu_competence: contenu
+          },
+          create: {
+            id_affectation_cours: a.id_affectation_cours,
+            portee: 'TRIMESTRE',
+            id_trimestre: input.id_trimestre!,
+            contenu_competence: contenu
+          }
+        });
+      }
+
+      return { supprimee: false };
+    });
+
+    return c.json({
+      success: true,
+      message: resultat.supprimee
+        ? 'Compétence supprimée'
+        : 'Compétence enregistrée',
+      portee: input.portee,
+      ...resultat
+    });
+
+  } catch (e) {
+    if (e instanceof Error) {
+      if (e.message === 'TRIMESTRE_NOT_FOUND') {
+        return error(c, 'Trimestre introuvable dans l’année active', 404);
+      }
+
+      if (e.message === 'LOT_NOT_FOUND') {
+        return error(c, 'Lot introuvable dans l’année active', 404);
+      }
+
+      if (e.message === 'INVALID_TRIMESTRE') {
+        return error(c, 'Le trimestre doit contenir exactement deux séquences', 409);
+      }
+
+      if (e.message === 'INVALID_LOT') {
+        return error(c, 'Le lot doit contenir exactement deux trimestres avec deux séquences chacun', 409);
+      }
+
+      if (e.message === 'COMPETENCE_LOCKED') {
+        return error(c, 'Impossible de modifier cette compétence : au moins une séquence de son périmètre est verrouillée.', 409);
+      }
+    }
+
+    console.error('Enregistrement compétence', e);
+    return error(c, 'Échec de l’enregistrement de la compétence');
+  }
+});
 
 async function resolveTarget(c: any, input: z.infer<typeof targetSchema>) {
   const year = await activeYear();
@@ -591,35 +919,117 @@ const sequences = await tx.sequence.findMany({
   }
 });
 
+
 app.post('/notes/valider', async c => {
   const parsed = targetSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return error(c, 'Données invalides');
+
   const target = await resolveTarget(c, parsed.data);
   if (target.failure) return target.failure;
+
   const { a, s, year } = target;
+
   if (!a || !s || !year) {
-  return error(c, 'Cours, séquence ou année scolaire introuvable.', 404);
-}
+    return error(c, 'Cours, séquence ou année scolaire introuvable.', 404);
+  }
+
+  // Vérifier qu'une compétence effective existe pour le trimestre.
+  const competence = await chargerCompetenceEffective(
+    a.id_affectation_cours,
+    s.id_trimestre,
+    year.id_annee
+  );
+
+  if (!competence.contenu_competence?.trim()) {
+    return error(
+      c,
+      'Impossible de valider les notes : aucune compétence n’est définie pour ce trimestre ou son lot.',
+      409
+    );
+  }
+
   try {
     const result = await prisma.$transaction(async tx => {
-await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${a.id_affectation_cours}), 0)`;
-      const enrolled = await tx.affectationEleve.findMany({ where: { id_classe: a.id_classe, id_annee: year.id_annee }, select: { id_eleve: true } });
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${a.id_affectation_cours}), 0)`;
+
+      const enrolled = await tx.affectationEleve.findMany({
+        where: {
+          id_classe: a.id_classe,
+          id_annee: year.id_annee
+        },
+        select: { id_eleve: true }
+      });
+
       if (!enrolled.length) throw new Error('EMPTY_CLASS');
-      const grades = await tx.note.findMany({ where: { id_affectation_cours: a.id_affectation_cours, id_sequence: s.id_sequence, id_eleve: { in: enrolled.map(e => e.id_eleve) } }, select: { id_eleve: true } });
+
+      const grades = await tx.note.findMany({
+        where: {
+          id_affectation_cours: a.id_affectation_cours,
+          id_sequence: s.id_sequence,
+          id_eleve: { in: enrolled.map(e => e.id_eleve) }
+        },
+        select: { id_eleve: true }
+      });
+
       if (grades.length !== enrolled.length) throw new Error('INCOMPLETE');
-      const lock = await tx.verrouillageNote.findUnique({ where: { id_affectation_cours_id_sequence: { id_affectation_cours: a.id_affectation_cours, id_sequence: s.id_sequence } } });
+
+      const lock = await tx.verrouillageNote.findUnique({
+        where: {
+          id_affectation_cours_id_sequence: {
+            id_affectation_cours: a.id_affectation_cours,
+            id_sequence: s.id_sequence
+          }
+        }
+      });
+
       if (lock?.est_verrouille) throw new Error('LOCKED');
+
       return tx.verrouillageNote.upsert({
-        where: { id_affectation_cours_id_sequence: { id_affectation_cours: a.id_affectation_cours, id_sequence: s.id_sequence } },
-        update: { est_verrouille: true, date_verrouillage: new Date(), id_admin: c.get('actor').role === 'admin' ? c.get('actor').id : null },
-        create: { id_affectation_cours: a.id_affectation_cours, id_sequence: s.id_sequence, est_verrouille: true, date_verrouillage: new Date(), id_admin: c.get('actor').role === 'admin' ? c.get('actor').id : null }
+        where: {
+          id_affectation_cours_id_sequence: {
+            id_affectation_cours: a.id_affectation_cours,
+            id_sequence: s.id_sequence
+          }
+        },
+        update: {
+          est_verrouille: true,
+          date_verrouillage: new Date(),
+          id_admin: c.get('actor').role === 'admin'
+            ? c.get('actor').id
+            : null
+        },
+        create: {
+          id_affectation_cours: a.id_affectation_cours,
+          id_sequence: s.id_sequence,
+          est_verrouille: true,
+          date_verrouillage: new Date(),
+          id_admin: c.get('actor').role === 'admin'
+            ? c.get('actor').id
+            : null
+        }
       });
     }, { timeout: 20000 });
-    return c.json({ success: true, message: 'Notes validées et verrouillées', est_verrouille: result.est_verrouille, date_verrouillage: result.date_verrouillage });
+
+    return c.json({
+      success: true,
+      message: 'Notes validées et verrouillées',
+      est_verrouille: result.est_verrouille,
+      date_verrouillage: result.date_verrouillage
+    });
+
   } catch (e) {
-    if (e instanceof Error && e.message === 'INCOMPLETE') return error(c, 'Tous les élèves de la classe doivent avoir une note avant validation', 409);
-    if (e instanceof Error && e.message === 'EMPTY_CLASS') return error(c, 'Impossible de valider une classe vide', 409);
-    if (e instanceof Error && e.message === 'LOCKED') return error(c, 'Notes déjà verrouillées', 409);
+    if (e instanceof Error && e.message === 'INCOMPLETE') {
+      return error(c, 'Tous les élèves de la classe doivent avoir une note avant validation', 409);
+    }
+
+    if (e instanceof Error && e.message === 'EMPTY_CLASS') {
+      return error(c, 'Impossible de valider une classe vide', 409);
+    }
+
+    if (e instanceof Error && e.message === 'LOCKED') {
+      return error(c, 'Notes déjà verrouillées', 409);
+    }
+
     console.error('Validation', e);
     return error(c, 'Échec de validation');
   }
@@ -758,18 +1168,33 @@ app.get('/notes/grille-trimestre', async c => {
   return error(c, 'Données du trimestre incomplètes.', 404);
 }
 
-  const [students, grades, locks] = await Promise.all([
-    prisma.affectationEleve.findMany({
-      where: { id_classe: a.id_classe, id_annee: year.id_annee },
-      include: { eleve: true },
-      orderBy: { eleve: { nom_complet: 'asc' } }
-    }),
-    prisma.note.findMany({
-      where: { id_affectation_cours: a.id_affectation_cours, id_sequence: { in: [cc.id_sequence, eva.id_sequence] } }
-    }),
-    // tous les verrous du cours (toutes séquences) : le coefficient est commun au cours entier
-    prisma.verrouillageNote.findMany({ where: { id_affectation_cours: a.id_affectation_cours, est_verrouille: true } })
-  ]);
+const [students, grades, locks, competence] = await Promise.all([
+  prisma.affectationEleve.findMany({
+    where: { id_classe: a.id_classe, id_annee: year.id_annee },
+    include: { eleve: true },
+    orderBy: { eleve: { nom_complet: 'asc' } }
+  }),
+
+  prisma.note.findMany({
+    where: {
+      id_affectation_cours: a.id_affectation_cours,
+      id_sequence: { in: [cc.id_sequence, eva.id_sequence] }
+    }
+  }),
+
+  prisma.verrouillageNote.findMany({
+    where: {
+      id_affectation_cours: a.id_affectation_cours,
+      est_verrouille: true
+    }
+  }),
+
+  chargerCompetenceEffective(
+    a.id_affectation_cours,
+    t.id_trimestre,
+    year.id_annee
+  )
+]);
 
   const lockOf = (id_sequence: string) => locks.find(l => l.id_sequence === id_sequence);
   const notesDe = (id_sequence: string) =>
@@ -789,6 +1214,12 @@ app.get('/notes/grille-trimestre', async c => {
     id_affectation_cours: a.id_affectation_cours,
     id_trimestre: t.id_trimestre,
     numero_trimestre: t.numero_trimestre,
+    competence: {
+  contenu: competence.contenu_competence,
+  portee_effective: competence.portee_effective,
+  competence_trimestre: competence.competence_trimestre,
+  competence_lot: competence.competence_lot
+},
     coefficient: num(a.coefficient),
     coefficient_modifiable: locks.length === 0,
     colonnes: {
@@ -949,11 +1380,28 @@ app.post('/notes/valider-trimestre', async c => {
   if (!parsed.success) return error(c, 'Données invalides');
   const target = await resolveTrimestre(c, parsed.data);
   if (target.failure) return target.failure;
-  const { a, t, year, cc, eva } = target;
-  if (!a || !t || !year || !cc || !eva) {
+ const { a, t, year, cc, eva } = target;
+
+if (!a || !t || !year || !cc || !eva) {
   return error(c, 'Données du trimestre incomplètes.', 404);
 }
-  const { parties } = parsed.data;
+
+// Vérifier qu'une compétence effective existe pour ce trimestre.
+const competence = await chargerCompetenceEffective(
+  a.id_affectation_cours,
+  t.id_trimestre,
+  year.id_annee
+);
+
+if (!competence.contenu_competence?.trim()) {
+  return error(
+    c,
+    'Impossible de valider les notes : aucune compétence n’est définie pour ce trimestre ou son lot.',
+    409
+  );
+}
+
+const { parties } = parsed.data;
 
   try {
     const verrouilles = await prisma.$transaction(async tx => {
@@ -1298,25 +1746,30 @@ async function buildWorkbookNotes(params: {
   const { cc, eva } = rolesTrimestre(t);
   const seqIds = [cc?.id_sequence, eva?.id_sequence].filter(Boolean) as string[];
 
-  const [students, grades, locks] = await Promise.all([
-    prisma.affectationEleve.findMany({
-      where: { id_classe: a.id_classe, id_annee: year.id_annee },
-      include: { eleve: true },
-      orderBy: { eleve: { nom_complet: 'asc' } }
-    }),
-    prisma.note.findMany({
-      where: {
-        id_affectation_cours: a.id_affectation_cours,
-        id_sequence: { in: seqIds }
-      }
-    }),
-    prisma.verrouillageNote.findMany({
-      where: {
-        id_affectation_cours: a.id_affectation_cours,
-        id_sequence: { in: seqIds }
-      }
-    })
-  ]);
+const [students, grades, locks, competence] = await Promise.all([
+  prisma.affectationEleve.findMany({
+    where: { id_classe: a.id_classe, id_annee: year.id_annee },
+    include: { eleve: true },
+    orderBy: { eleve: { nom_complet: 'asc' } }
+  }),
+  prisma.note.findMany({
+    where: {
+      id_affectation_cours: a.id_affectation_cours,
+      id_sequence: { in: seqIds }
+    }
+  }),
+  prisma.verrouillageNote.findMany({
+    where: {
+      id_affectation_cours: a.id_affectation_cours,
+      id_sequence: { in: seqIds }
+    }
+  }),
+  chargerCompetenceEffective(
+    a.id_affectation_cours,
+    t.id_trimestre,
+    year.id_annee
+  )
+]);
 
   const notesCC = new Map<string, number>();
   const notesEva = new Map<string, number>();
@@ -1379,20 +1832,37 @@ async function buildWorkbookNotes(params: {
   ws.getRow(2).height = 20;
 
   // Métadonnées du cours
-  const info: [string, string][] = [
-    ['Année scolaire', year.libelle_annee],
-    ['Classe', a.classe.nom_classe],
-    ['Matière', a.matiere.libelle_matiere],
-    ['Enseignant', a.enseignant.nom_complet],
-    ['Coefficient', String(coefficient)],
-    ['Statut', statutTexte]
-  ];
-  info.forEach(([label, value], i) => {
-    const r = 4 + i;
-    ws.mergeCells(`A${r}:F${r}`);
-    ws.getCell(`A${r}`).value = { richText: [{ text: `${label} : `, font: { bold: true } }, { text: value }] };
-    ws.getRow(r).height = 18;
-  });
+const info: [string, string][] = [
+  ['Année scolaire', year.libelle_annee],
+  ['Classe', a.classe.nom_classe],
+  ['Matière', a.matiere.libelle_matiere],
+  ['Enseignant', a.enseignant.nom_complet],
+  ['Coefficient', String(coefficient)],
+  ['Statut', statutTexte],
+  [
+    'Compétence',
+    competence.contenu_competence ?? 'Non définie'
+  ]
+];
+info.forEach(([label, value], i) => {
+  const r = 4 + i;
+
+  ws.mergeCells(`A${r}:F${r}`);
+
+  ws.getCell(`A${r}`).value = {
+    richText: [
+      { text: `${label} : `, font: { bold: true } },
+      { text: value }
+    ]
+  };
+
+  ws.getCell(`A${r}`).alignment = {
+    vertical: 'middle',
+    wrapText: i === 6
+  };
+
+  ws.getRow(r).height = i === 6 ? 45 : 18;
+});
 
   // En-tête des colonnes du tableau
   const HEADER_ROW = 11;
@@ -1539,5 +2009,7 @@ app.get('/dashboard/export', async c => {
     'Content-Disposition': `attachment; filename="${fileName}"`
   });
 });
+
+
 
 export default app;

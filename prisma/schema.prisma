@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -32,20 +31,23 @@ model LotTrimestre {
   annee      AnneeScolaire @relation(fields: [id_annee], references: [id_annee], onDelete: Restrict)
   trimestres Trimestre[]
 
+  competences Competence[]
+
   @@unique([id_annee, numero_lot])
 }
 
 model Trimestre {
-  id_trimestre     String @id @default(uuid()) @db.Uuid
+  id_trimestre     String  @id @default(uuid()) @db.Uuid
   numero_trimestre Int
-  id_annee         String @db.Uuid
+  id_annee         String  @db.Uuid
   id_lot           String? @db.Uuid
 
   annee AnneeScolaire @relation(fields: [id_annee], references: [id_annee], onDelete: Restrict)
   lot   LotTrimestre? @relation(fields: [id_lot], references: [id_lot], onDelete: Restrict)
 
-  sequences Sequence[]
-  resultats ResultatTrimestriel[]
+  sequences   Sequence[]
+  resultats   ResultatTrimestriel[]
+  competences Competence[]
 
   @@unique([id_annee, numero_trimestre])
   @@index([id_lot])
@@ -74,7 +76,7 @@ model Classe {
 
   id_niveau String? @db.Uuid
 
-  niveau       Niveau?              @relation(fields: [id_niveau], references: [id_niveau], onDelete: Restrict)
+  niveau       Niveau?            @relation(fields: [id_niveau], references: [id_niveau], onDelete: Restrict)
   eleves       AffectationEleve[]
   affectations AffectationCours[]
 }
@@ -84,9 +86,9 @@ model Eleve {
   nom_complet String
   est_actif   Boolean @default(true)
 
-  classes    AffectationEleve[]
-  notes      Note[]
-  resultats  ResultatTrimestriel[]
+  classes   AffectationEleve[]
+  notes     Note[]
+  resultats ResultatTrimestriel[]
 }
 
 model Matiere {
@@ -105,19 +107,20 @@ model Enseignant {
   mot_de_passe  String
   est_actif     Boolean @default(true)
 
-  affectations         AffectationCours[]
+  affectations          AffectationCours[]
   autorisationsMatieres AutorisationMatiere[]
 }
+
 // --------------------------------------------------
 // 3. ADMINISTRATION
 // --------------------------------------------------
 
 model Administrateur {
-  id_admin      String  @id @default(uuid()) @db.Uuid
-  nom_complet   String
-  email         String? @unique
-  mot_de_passe  String
-  est_actif     Boolean @default(true)
+  id_admin     String  @id @default(uuid()) @db.Uuid
+  nom_complet  String
+  email        String? @unique
+  mot_de_passe String
+  est_actif    Boolean @default(true)
 
   verrouillages VerrouillageNote[]
 }
@@ -172,7 +175,7 @@ model AffectationCours {
   notes         Note[]
   verrouillages VerrouillageNote[]
   resultats     ResultatTrimestriel[]
-
+  competences   Competence[]
   // Une matière possède un seul enseignant
   // par classe et par année scolaire.
 
@@ -295,7 +298,7 @@ model AutorisationMatiere {
 // --------------------------------------------------
 
 model Niveau {
-  id_niveau     String @id @default(uuid()) @db.Uuid
+  id_niveau      String @id @default(uuid()) @db.Uuid
   libelle_niveau String @unique
 
   classes  Classe[]
@@ -317,4 +320,31 @@ model ProgrammeNiveau {
 
   @@unique([id_niveau, id_matiere])
   @@index([id_matiere])
+}
+
+enum PorteeCompetence {
+  LOT
+  TRIMESTRE
+}
+
+model Competence {
+  id_competence String @id @default(uuid()) @db.Uuid
+
+  id_affectation_cours String           @db.Uuid
+  portee               PorteeCompetence
+  id_lot               String?          @db.Uuid
+  id_trimestre         String?          @db.Uuid
+
+  contenu_competence String @db.Text
+
+  date_creation     DateTime @default(now())
+  date_modification DateTime @updatedAt
+
+  affectationCours AffectationCours @relation(fields: [id_affectation_cours], references: [id_affectation_cours], onDelete: Restrict)
+  lot              LotTrimestre?    @relation(fields: [id_lot], references: [id_lot], onDelete: Restrict)
+  trimestre        Trimestre?       @relation(fields: [id_trimestre], references: [id_trimestre], onDelete: Restrict)
+
+  @@unique([id_affectation_cours, id_lot])
+  @@unique([id_affectation_cours, id_trimestre])
+  @@index([id_affectation_cours])
 }
