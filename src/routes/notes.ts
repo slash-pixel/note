@@ -1697,39 +1697,38 @@ return [{
   id_affectation_cours: a.id_affectation_cours,
   id_sequence: s.id_sequence,
 
-  id_lot: s.trimestre.id_lot,
-  numero_lot: s.trimestre.lot?.numero_lot ?? null,
-  libelle_lot: s.trimestre.lot
-    ? `Lot ${s.trimestre.lot.numero_lot}`
-    : null,
+id_lot: s.trimestre.id_lot,
+numero_lot: s.trimestre.lot?.numero_lot ?? null,
+libelle_lot: s.trimestre.lot
+  ? `Trimestre ${s.trimestre.lot.numero_lot}`
+  : null,
 
   classe: a.classe.nom_classe,
   matiere: a.matiere.libelle_matiere,
   enseignant: a.enseignant.nom_complet,
   coefficient: num(a.coefficient),
 
-  trimestre: s.trimestre.numero_trimestre,
-  sequence: s.numero_sequence,
+trimestre: s.trimestre.lot?.numero_lot ?? 0,
+sequence: s.trimestre.numero_trimestre,
 
-  type: typeSeq.get(s.id_sequence) ?? 'cc',
-  libelle_partie: typeSeq.get(s.id_sequence) === 'eva'
-    ? `Éva de niveau ${s.trimestre.numero_trimestre}`
-    : `CC${s.trimestre.numero_trimestre}`,
-
+type: typeSeq.get(s.id_sequence) ?? 'cc',
+libelle_partie: typeSeq.get(s.id_sequence) === 'eva'
+  ? 'Éval-2'
+  : 'Éval-1',
   effectif: effectifByClass.get(a.id_classe) ?? 0,
   notes_saisies: counts.get(k) ?? 0,
 
   statut: verrouille ? 'verrouille' as const : 'brouillon' as const,
   date_verrouillage: lock?.date_verrouillage ?? null,
 
-  nom_fichier: buildFileName({
-    annee: year.libelle_annee,
-    classe: a.classe.nom_classe,
-    matiere: a.matiere.libelle_matiere,
-    trimestre: s.trimestre.numero_trimestre,
-    partie: typeSeq.get(s.id_sequence) ?? 'cc',
-    verrouille
-  })
+nom_fichier: buildFileName({
+  annee: year.libelle_annee,
+  classe: a.classe.nom_classe,
+  matiere: a.matiere.libelle_matiere,
+  trimestre: s.trimestre.lot?.numero_lot ?? s.trimestre.numero_trimestre,
+  partie: typeSeq.get(s.id_sequence) ?? 'cc',
+  verrouille
+})
 }];
 
   });
