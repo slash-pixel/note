@@ -68,16 +68,16 @@ const getSequence = (id_sequence: string, id_annee: string) =>
       id_sequence,
       trimestre: { id_annee }
     },
+include: {
+  trimestre: {
     include: {
-      trimestre: {
-        include: {
-          lot: true,
-          sequences: {
-            orderBy: { numero_sequence: 'asc' }
-          }
-        }
+      lot: true,
+      sequences: {
+        orderBy: { numero_sequence: 'asc' }
       }
     }
+  }
+}
   });
 
   // Récupère la compétence effective d'un trimestre.
@@ -205,11 +205,11 @@ app.get('/lots', async c => {
   return c.json(lots.map(lot => ({
     id_lot: lot.id_lot,
     numero_lot: lot.numero_lot,
-    libelle_lot: `Lot ${lot.numero_lot}`,
+    libelle_lot: `Trimestre ${lot.numero_lot}`,
     trimestres: lot.trimestres.map(t => ({
       id_trimestre: t.id_trimestre,
-      numero_trimestre: t.numero_trimestre,
-      libelle_trimestre: `Trimestre ${t.numero_trimestre}`,
+      trimestre: lot.numero_lot,
+libelle_trimestre: `Séquence ${t.numero_trimestre}`,
       sequences: t.sequences.map(s => ({
         id_sequence: s.id_sequence,
         numero_sequence: s.numero_sequence
@@ -239,7 +239,10 @@ app.get('/trimestres', async c => {
     trimestres.map(t => ({
       ...t,
       numero_lot: t.lot?.numero_lot ?? null,
-      libelle_lot: t.lot ? `Lot ${t.lot.numero_lot}` : null
+      libelle_lot: t.lot
+        ? `Trimestre ${t.lot.numero_lot}`
+        : null,
+      libelle_trimestre: `Séquence ${t.numero_trimestre}`
     }))
   );
 });
@@ -264,20 +267,20 @@ app.get('/sequences', async c => {
 
     id_lot: t.id_lot,
     numero_lot: t.lot?.numero_lot ?? null,
-    libelle_lot: t.lot ? `Lot ${t.lot.numero_lot}` : null,
+    libelle_lot: t.lot
+      ? `Trimestre ${t.lot.numero_lot}`
+      : null,
 
     id_trimestre: t.id_trimestre,
     numero_trimestre: t.numero_trimestre,
-    libelle_trimestre: `Trimestre ${t.numero_trimestre}`,
+    libelle_trimestre: `Séquence ${t.numero_trimestre}`,
 
-    sequences: t.sequences.map((s, index) => ({
+    sequences: t.sequences.map(s => ({
       id_sequence: s.id_sequence,
       numero_sequence: s.numero_sequence,
-      type_sequence: index === 0 ? 'cc' : 'eva',
-      poids: index === 0 ? 30 : 70,
-      libelle_sequence: index === 0
-        ? `CC${t.numero_trimestre}`
-        : `Éva de niveau ${t.numero_trimestre}`
+      type_sequence: s.numero_sequence === 1 ? 'cc' : 'eva',
+      poids: s.numero_sequence === 1 ? 30 : 70,
+      libelle_sequence: `Éval-${s.numero_sequence}`
     }))
   })));
 });
@@ -651,6 +654,7 @@ async function resolveTarget(c: any, input: z.infer<typeof targetSchema>) {
 }
 const POIDS_CC = new Prisma.Decimal('0.3');
 const POIDS_EVA = new Prisma.Decimal('0.7');
+
 type TrimestreAvecSequences = Prisma.TrimestreGetPayload<{
   include: {
     sequences: {
@@ -661,10 +665,25 @@ type TrimestreAvecSequences = Prisma.TrimestreGetPayload<{
   };
 }>;
 
-// 1re séquence du trimestre = CC, 2e = Éva de niveau
-const rolesTrimestre = (t: TrimestreAvecSequences) => ({ cc: t.sequences[0] ?? null, eva: t.sequences[1] ?? null });
-const libelleCC = (numeroTrimestre: number) => `CC${numeroTrimestre}`;
-const libelleEva = (numeroTrimestre: number) => `Éva de niveau ${numeroTrimestre}`;
+type TrimestreAvecLotEtSequences = Prisma.TrimestreGetPayload<{
+  include: {
+    lot: true;
+    sequences: {
+      orderBy: {
+        numero_sequence: 'asc';
+      };
+    };
+  };
+}>;
+
+// 1re séquence = Éval-1 ; 2e séquence = Éval-2
+const rolesTrimestre = (t: TrimestreAvecSequences) => ({
+  cc: t.sequences[0] ?? null,
+  eva: t.sequences[1] ?? null
+});
+
+const libelleCC = (_numeroTrimestre: number) => 'Éval-1';
+const libelleEva = (_numeroTrimestre: number) => 'Éval-2';
 
 function calculerTrimestre(
   cc: Prisma.Decimal | null | undefined,
@@ -1739,7 +1758,7 @@ interface AffectationExport {
 
 async function buildWorkbookNotes(params: {
   affectation: AffectationExport;
-  trimestre: TrimestreAvecSequences;
+  trimestre: TrimestreAvecLotEtSequences;
   annee: { id_annee: string; libelle_annee: string };
 }) {
   const { affectation: a, trimestre: t, annee: year } = params;
@@ -1807,7 +1826,11 @@ const [students, grades, locks, competence] = await Promise.all([
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Collège Catholique Saint Charles Borromée';
   wb.created = new Date();
-  const ws = wb.addWorksheet(`Notes T${t.numero_trimestre}`);
+ const numeroLot = t.lot?.numero_lot ?? 0;
+
+const ws = wb.addWorksheet(
+  `Notes T${numeroLot} S${t.numero_trimestre}`
+);
   ws.columns = [
     { width: 8 },  // A: N°
     { width: 44 }, // B: Nom et prénom(s) de l'élève
@@ -1826,7 +1849,7 @@ const [students, grades, locks, competence] = await Promise.all([
   ws.getRow(1).height = 28;
 
   ws.mergeCells('A2:F2');
-  ws.getCell('A2').value = `Relevé des notes — Trimestre ${t.numero_trimestre}`;
+ws.getCell('A2').value =`Relevé des notes — Trimestre ${numeroLot} / Séquence ${t.numero_trimestre}`;
   ws.getCell('A2').font = { bold: true, size: 11, color: { argb: GOLD } };
   ws.getCell('A2').alignment = { horizontal: 'center', vertical: 'middle' };
   ws.getRow(2).height = 20;
@@ -1837,6 +1860,10 @@ const info: [string, string][] = [
   ['Classe', a.classe.nom_classe],
   ['Matière', a.matiere.libelle_matiere],
   ['Enseignant', a.enseignant.nom_complet],
+  [
+  'Période',
+  `Trimestre ${numeroLot} / Séquence ${t.numero_trimestre}`
+],
   ['Coefficient', String(coefficient)],
   ['Statut', statutTexte],
   [
@@ -1856,19 +1883,19 @@ info.forEach(([label, value], i) => {
     ]
   };
 
-  ws.getCell(`A${r}`).alignment = {
-    vertical: 'middle',
-    wrapText: i === 6
-  };
+ws.getCell(`A${r}`).alignment = {
+  vertical: 'middle',
+  wrapText: i === 7
+};
 
-  ws.getRow(r).height = i === 6 ? 45 : 18;
+ws.getRow(r).height = i === 7 ? 45 : 18;
 });
 
   // En-tête des colonnes du tableau
-  const HEADER_ROW = 11;
+  const HEADER_ROW = 12;
   const header = ws.getRow(HEADER_ROW);
-  const libelleColCC = cc ? `${libelleCC(t.numero_trimestre)} (30 %)` : 'Éval. continue (30 %)';
-  const libelleColEva = eva ? `${libelleEva(t.numero_trimestre)} (70 %)` : 'Éva harmonisée (70 %)';
+const libelleColCC = 'Éval-1 (30 %)';
+const libelleColEva = 'Éval-2 (70 %)';
 
   header.values = [
     'N°',
